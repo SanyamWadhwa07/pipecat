@@ -669,5 +669,52 @@ class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._texts(), ["What's the weather?", "And the time?"])
 
 
+class TestUltravoxContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Ultravox can't remove or insert content, so an edit changes the context only."""
+
+    def setUp(self):
+        mod = pytest.importorskip("pipecat.services.ultravox.llm")
+        self.service = mod.UltravoxRealtimeLLMService(
+            params=mod.OneShotInputParams(api_key="test-key", system_prompt="test"),
+        )
+        self.service.push_frame = AsyncMock()
+        self.service._send = AsyncMock()
+        # The call is connected.
+        self.service._socket = object()
+        self.service._context_sync.conversation_set_up()
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame):
+        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.service._send.assert_not_awaited()
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.service._send.assert_not_awaited()
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't insert messages", warning)
+
+
 if __name__ == "__main__":
     unittest.main()
