@@ -32,12 +32,17 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -54,11 +59,15 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
-from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    standard_message_text,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.azure.common import AzureTokenProvider
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
@@ -383,8 +392,6 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         self._interim_transcription_text = ""
         self._websocket = None
         self._receive_task = None
-        self._context: LLMContext | None = None
-        self._last_context_message_count = 0
 
         self._input_sample_rate: int | None = None
         self._output_sample_rate: int | None = None
@@ -404,12 +411,28 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         self._current_assistant_response = None
         self._current_audio_response: CurrentAudioResponse | None = None
         self._tts_started = False
-        self._transcript_awaiting_context = False
         self._user_audio_preroll = bytearray()
         self._user_audio_preroll_secs = _DEFAULT_USER_AUDIO_PREROLL_SECS
 
         self._pending_function_calls = {}
-        self._completed_tool_calls = set()
+        # Keeps the API's conversation in sync with appended messages and
+        # function call results as their frames pass, and says when the
+        # assistant aggregator wants a response. It asks this service to act
+        # through the `_on_context_sync_*` handlers.
+        self._context_sync = RealtimeContextSync()
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_settle_function_call", self._on_context_sync_settle_function_call
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
 
         self._register_event_handler("on_conversation_item_created")
         self._register_event_handler("on_conversation_item_updated")
@@ -429,6 +452,20 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate usage metrics."""
         return True
+
+    @property
+    def _conversation_is_set_up(self) -> bool:
+        """Whether the API holds the session's conversation, so it can take changes to it."""
+        return self._api_session_ready and not self._llm_needs_conversation_setup
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     def set_audio_input_paused(self, paused: bool):
         """Set whether audio input is paused.
@@ -658,7 +695,15 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         if isinstance(frame, TranscriptionFrame):
             pass
         elif isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context)
+            await self._handle_context(frame.context, direction)
+        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+            self._context_sync.handle_pre_seed_context(frame)
+        elif isinstance(frame, LLMMessagesAppendFrame):
+            await self._handle_messages_append(frame)
+        elif isinstance(frame, LLMMessagesUpdateFrame):
+            await self._handle_messages_update(frame)
+        elif isinstance(frame, LLMMessagesTransformFrame):
+            await self._handle_messages_transform(frame)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -681,65 +726,127 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
 
         await self.push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext):
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, sending function call results to the API on the way.
+
+        Results are broadcast by the base service; the downstream copy is
+        observed here and sent to the API as it is produced. The frame
+        travels on to the assistant aggregator, which records it in the
+        context and decides when the model should answer.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame pushing.
+        """
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, FunctionCallResultFrame):
+            await self._handle_function_call_result(frame)
+        await super().push_frame(frame, direction)
+
+    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
+        """Have the context sync send a function call's final result to the API.
+
+        An intermediate result is dropped, with an error: the API takes one
+        output per call.
+        """
+        is_final = frame.properties.is_final if frame.properties else True
+        if not is_final:
+            logger.error(
+                f"{self}: Voice Live does not support streamed async tool results; "
+                f"dropping intermediate result for tool_call_id={frame.tool_call_id}. "
+                f"Consider another LLM service if your tool needs to stream "
+                f"intermediate results."
+            )
+            await self.push_error(
+                error_msg="Voice Live does not support streamed async tool results.",
+            )
+            return
+        await self._context_sync.handle_function_call_result(frame)
+
+    async def _on_context_sync_send_function_call_result(
+        self, context_sync: RealtimeContextSync, frame: FunctionCallResultFrame
+    ):
+        """Send a function call's final result to the API, as the context sync asks."""
+        result = (
+            json.dumps(frame.result, ensure_ascii=False)
+            if frame.result is not None
+            else "COMPLETED"
+        )
+        await self._send_tool_result(frame.tool_call_id, result)
+
+    async def _on_context_sync_settle_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str | None
+    ):
+        """Settle a function call with a result, as the context sync asks."""
+        await self._send_tool_result(tool_call_id, result)
+
+    async def _handle_context(
+        self, context: LLMContext, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ):
         """Handle LLM context updates."""
-        if not self._context:
-            self._context = context
-            self._last_context_message_count = len(context.get_messages())
-            await self._process_completed_function_calls(send_new_results=False)
-            await self._create_response()
-        else:
-            self._context = context
-            await self._process_completed_function_calls(send_new_results=True)
+        await self._context_sync.handle_context(context, direction)
 
-            # Check for new user messages (e.g. from text input).
-            # The context is a shared mutable object, so we track the last
-            # known message count to detect new additions.
-            messages = self._context.get_messages()
-            current_count = len(messages)
-            if current_count < self._last_context_message_count:
-                # A shorter context replaced the old one (set_messages, a new
-                # LLMContext), so new messages are counted from its length. A
-                # transcript still awaited may not be in it.
-                self._last_context_message_count = current_count
-                self._transcript_awaiting_context = False
-            elif current_count > self._last_context_message_count:
-                new_messages = messages[self._last_context_message_count :]
-                last_msg = messages[-1]
-                self._last_context_message_count = current_count
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Start the session from its first context, as the context sync asks."""
+        # The response creates the conversation from the context on its way.
+        await self._create_response()
 
-                # A transcript this service pushed is the caller's audio turn,
-                # which Voice Live already has along with a response for it, so
-                # sending it as a text item would duplicate the turn. Only a
-                # user message consumes it: a tool result can reach the context
-                # first.
-                if self._transcript_awaiting_context:
-                    if any(
-                        not isinstance(m, LLMSpecificMessage) and m.get("role") == "user"
-                        for m in new_messages
-                    ):
-                        self._transcript_awaiting_context = False
-                    return
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
+        """Create the response the context sync asks for."""
+        await self._create_response()
 
-                # LLMSpecificMessages are opaque provider-specific payloads, not
-                # standard user messages — skip them.
-                if isinstance(last_msg, LLMSpecificMessage):
-                    return
+    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
+        """Put appended messages into the conversation as items, for the model to take in.
 
-                if last_msg.get("role") == "user":
-                    content = cast("str | list[dict[str, Any]]", last_msg.get("content", ""))
-                    if isinstance(content, list):
-                        content = " ".join(
-                            c.get("text", "") for c in content if c.get("type") == "text"
-                        )
-                    if content:
-                        item = events.ConversationItem(
-                            role="user",
-                            type="message",
-                            content=[events.ItemContent(type="input_text", text=content)],
-                        )
-                        await self.send_client_event(events.ConversationItemCreateEvent(item=item))
-                        await self._create_response()
+        Whether the model answers them is the aggregator's call: an append
+        that asks to run comes back to this service as the context frame the
+        assistant aggregator pushes upstream, which creates the response (see
+        :meth:`_handle_context`).
+
+        The messages are taken from this frame, not read from the context.
+        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+        explains why.
+        """
+        await self._context_sync.handle_messages_append(frame)
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the conversation as items, as the context sync asks.
+
+        Before the session's conversation is set up, nothing is sent: the setup
+        sends the context sync's current context, which holds the messages.
+        """
+        if not self._conversation_is_set_up:
+            return
+        for message in messages:
+            text = standard_message_text(message)
+            if text:
+                item = events.ConversationItem(
+                    role="user",
+                    type="message",
+                    content=[events.ItemContent(type="input_text", text=text)],
+                )
+                await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+
+    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+        """Have the context sync carry an update's changes to the context.
+
+        This service makes no removals or insertions in the API's
+        conversation, so the conversation stays as it is and the context sync
+        logs a warning that says so.
+        """
+        await self._context_sync.handle_messages_update(frame)
+
+    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+        """Have the context sync carry a transform's changes to the context.
+
+        The API's conversation stays as it is, as for an update (see
+        :meth:`_handle_messages_update`).
+        """
+        await self._context_sync.handle_messages_transform(frame)
 
     #
     # WebSocket communication
@@ -798,14 +905,13 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
                 await self.cancel_task(self._receive_task, timeout=1.0)
                 self._receive_task = None
 
-            self._completed_tool_calls = set()
+            self._context_sync.session_ended()
             self._audio_send_logged = False
             self._interim_transcription_text = ""
             self._response_in_flight = False
             self._response_request_event_id = None
             self._run_llm_when_response_done = False
             self._run_llm_when_api_session_ready = False
-            self._transcript_awaiting_context = False
             self._user_audio_preroll = bytearray()
             self._current_assistant_response = None
             self._current_audio_response = None
@@ -871,9 +977,10 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         if settings.modalities and "audio" not in settings.modalities:
             settings.voice = None
 
-        if self._context:
+        context = self._context_sync.current_context
+        if context:
             llm_invocation_params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
                 service_tools=settings.tools,
             )
@@ -991,6 +1098,8 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         self._response_in_flight = True
         self._response_request_event_id = None
         self._current_response_id = evt.response.get("id")
+        # The response takes in everything delivered before it.
+        self._context_sync.response_started()
         if self._cancel_announced_response:
             self._cancel_announced_response = False
             self._interrupted_response_id = self._current_response_id
@@ -1081,7 +1190,6 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         # reaches the context.
         transcript = evt.transcript.strip() if evt.transcript else ""
         if transcript:
-            self._transcript_awaiting_context = True
             await self.push_frame(
                 TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt),
                 FrameDirection.UPSTREAM,
@@ -1255,8 +1363,7 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         This fully resets the server-side conversation state. Audio buffers,
         pending function calls, and conversation history are cleared.
         """
-        context = self._context
-        if context is None:
+        if self._context is None:
             logger.warning(
                 "reset_conversation called before an initial context was received; nothing to reset"
             )
@@ -1265,14 +1372,13 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         logger.debug("Resetting Voice Live conversation")
         await self._disconnect()
 
-        # Clearing the tracked context sends the history to the new session:
-        # _handle_context only runs conversation setup when it has none.
-        self._context = None
-        self._last_context_message_count = 0
         self._llm_needs_conversation_setup = True
+        await self._context_sync.settle_context_function_calls(send_new_results=False)
 
         await self._connect()
-        await self._handle_context(context)
+        # The response sets the new session's conversation up from the context
+        # on its way.
+        await self._create_response()
 
     async def _create_response(self):
         """Create an assistant response."""
@@ -1287,20 +1393,21 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
             self._run_llm_when_response_done = True
             return
 
-        assert self._context is not None
-
         adapter = self.get_llm_adapter()
 
         if self._llm_needs_conversation_setup:
-            self._log_llm_conversation_setup(self._context)
+            context = self._context_sync.current_context
+            assert context is not None
+            self._log_llm_conversation_setup(context)
 
             llm_invocation_params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
             )
 
             for item in llm_invocation_params["messages"]:
                 await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+            self._context_sync.conversation_set_up()
 
             await self._send_session_update()
             self._llm_needs_conversation_setup = False
@@ -1335,72 +1442,6 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         await self.stop_all_metrics()
         if self._run_llm_when_response_done:
             self._run_llm_when_response_done = False
-            await self._create_response()
-
-    async def _process_completed_function_calls(self, send_new_results: bool):
-        """Process completed function calls and send results to the service."""
-        assert self._context is not None
-
-        sent_new_result = False
-
-        for message in self._context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
-            if isinstance(message, LLMSpecificMessage):
-                continue
-
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.tool_call_id in self._completed_tool_calls:
-                    continue
-                if async_payload.kind == "started":
-                    # The provider already issued the tool call and natively
-                    # awaits a result; nothing to send for the started marker.
-                    continue
-                if async_payload.kind == "intermediate":
-                    logger.error(
-                        f"{self}: Voice Live does not support streamed async "
-                        f"tool results; dropping intermediate result for "
-                        f"tool_call_id={async_payload.tool_call_id}. Consider "
-                        f"another LLM service if your tool needs to stream "
-                        f"intermediate results."
-                    )
-                    await self.push_error(
-                        error_msg="Voice Live does not support streamed async tool results.",
-                    )
-                    continue
-                if async_payload.kind == "final":
-                    # Deliver via the formal tool-result channel — same path
-                    # as a synchronous tool result, just delayed.
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            async_payload.tool_call_id, async_payload.result
-                        )
-                    self._completed_tool_calls.add(async_payload.tool_call_id)
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
-
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") == "tool" and message.get("content") != "IN_PROGRESS":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            tool_call_id, cast(str | None, message.get("content"))
-                        )
-                    self._completed_tool_calls.add(tool_call_id)
-
-        # If we reported any new tool call results to the service, trigger
-        # another response
-        if sent_new_result:
             await self._create_response()
 
     async def _send_user_audio(self, frame):

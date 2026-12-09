@@ -404,6 +404,9 @@ class ContextOnlyEditTests:
     def _build_service(self):
         raise NotImplementedError
 
+    def _end_response(self):
+        """Mark the response the service created as done, where the service tracks one."""
+
     def setUp(self):
         self.service = self._build_service()
         self.service.send_client_event = AsyncMock()
@@ -422,7 +425,7 @@ class ContextOnlyEditTests:
     async def _start_session(self, context: LLMContext):
         """Run the session's first context frame, and the response it creates to its end."""
         await self._process(LLMContextFrame(context=context))
-        self.service._response_active = False
+        self._end_response()
         self.service.send_client_event.reset_mock()
 
     async def test_an_update_changes_the_context_only_and_says_so(self):
@@ -481,12 +484,27 @@ class TestGrokRealtimeContextEdits(ContextOnlyEditTests, unittest.IsolatedAsynci
 
         return GrokRealtimeLLMService(api_key="test")
 
+    def _end_response(self):
+        self.service._response_active = False
+
 
 class TestInworldRealtimeContextEdits(ContextOnlyEditTests, unittest.IsolatedAsyncioTestCase):
     def _build_service(self):
         from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 
         return InworldRealtimeLLMService(api_key="test")
+
+
+class TestAzureVoiceLiveContextEdits(ContextOnlyEditTests, unittest.IsolatedAsyncioTestCase):
+    def _build_service(self):
+        from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
+
+        return AzureVoiceLiveLLMService(
+            api_key="test", endpoint="https://my-resource.services.ai.azure.com"
+        )
+
+    def _end_response(self):
+        self.service._response_in_flight = False
 
 
 class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
