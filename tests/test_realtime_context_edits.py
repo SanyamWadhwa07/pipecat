@@ -394,13 +394,18 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
                 self.service.push_error.assert_not_awaited()
 
 
-class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
-    """Grok Realtime makes no removals or insertions at the API, so an edit changes the context only."""
+class ContextOnlyEditTests:
+    """A service that makes no removals or insertions at its API: an edit changes the context only.
+
+    For services that speak the OpenAI Realtime protocol. A subclass builds
+    the service.
+    """
+
+    def _build_service(self):
+        raise NotImplementedError
 
     def setUp(self):
-        from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
-
-        self.service = GrokRealtimeLLMService(api_key="test")
+        self.service = self._build_service()
         self.service.send_client_event = AsyncMock()
         self.service.push_frame = AsyncMock()
         self.service._api_session_ready = True
@@ -468,6 +473,20 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
         self.assertEqual([e.type for e in self._sent()], ["response.create"])
+
+
+class TestGrokRealtimeContextEdits(ContextOnlyEditTests, unittest.IsolatedAsyncioTestCase):
+    def _build_service(self):
+        from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
+
+        return GrokRealtimeLLMService(api_key="test")
+
+
+class TestInworldRealtimeContextEdits(ContextOnlyEditTests, unittest.IsolatedAsyncioTestCase):
+    def _build_service(self):
+        from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
+
+        return InworldRealtimeLLMService(api_key="test")
 
 
 class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
