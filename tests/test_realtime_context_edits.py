@@ -394,6 +394,82 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
                 self.service.push_error.assert_not_awaited()
 
 
+class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Grok Realtime makes no removals or insertions at the API, so an edit changes the context only."""
+
+    def setUp(self):
+        from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
+
+        self.service = GrokRealtimeLLMService(api_key="test")
+        self.service.send_client_event = AsyncMock()
+        self.service.push_frame = AsyncMock()
+        self.service._api_session_ready = True
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        await self.service.process_frame(frame, direction)
+
+    def _sent(self) -> list:
+        return [c.args[0] for c in self.service.send_client_event.call_args_list]
+
+    async def _start_session(self, context: LLMContext):
+        """Run the session's first context frame, and the response it creates to its end."""
+        await self._process(LLMContextFrame(context=context))
+        self.service._response_active = False
+        self.service.send_client_event.reset_mock()
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._sent(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self._sent(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't insert messages", warning)
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimePreSeedFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        items = json.dumps([e.item.model_dump() for e in self._sent() if hasattr(e, "item")])
+        self.assertIn("What's the time?", items)
+        self.assertNotIn("What's the weather?", items)
+
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        await self._start_session(context)
+        await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual([e.type for e in self._sent()], ["response.create"])
+
+
 class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
     """The Gemini Live API can't remove or insert content, so an edit changes the context only."""
 
