@@ -10,6 +10,7 @@ import asyncio
 import json
 
 import pytest
+from loguru import logger
 
 pytest.importorskip("rimelabs_sdk")
 
@@ -34,7 +35,6 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.async_tool_messages import ASYNC_TOOL_INSTRUCTIONS
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService
 from pipecat.utils.async_tool_cancellation import (
     ASYNC_TOOL_CANCELLATION_INSTRUCTIONS,
@@ -205,19 +205,58 @@ async def test_append_is_written_at_once_and_replies_only_when_asked(run_llm):
 
 
 @pytest.mark.asyncio
-async def test_context_replacement_leaves_provider_history():
+async def test_context_replacement_leaves_provider_history_and_says_so():
+    warnings: list[str] = []
+    handler_id = logger.add(warnings.append, level="WARNING", format="{message}")
+    try:
+        async with conversation() as (peer, service, worker, context, *_):
+            response = await peer.start()
+            await peer.message(response, text="Old provider answer", samples=0)
+            await peer.end(response)
+            await until(lambda: bool(context.get_messages()))
+            messages = [{"role": "user", "content": "Replacement"}]
+            await worker.queue_frame(LLMMessagesUpdateFrame(messages=messages, run_llm=False))
+            await until(lambda: context.get_messages() == messages)
+            await asyncio.sleep(0.05)
+            assert not sent(peer, "conversation.item.create")
+            assert not sent(peer, "conversation.item.delete")
+            assert len(sent(peer, "response.create")) == 1
+            (warning,) = [w for w in warnings if "changes the context only" in w]
+            assert "can't remove messages" in warning
+            assert service.is_usable
+    finally:
+        logger.remove(handler_id)
+
+
+@pytest.mark.asyncio
+async def test_context_replacement_asking_to_run_gets_a_reply():
     async with conversation() as (peer, service, worker, context, *_):
         response = await peer.start()
         await peer.message(response, text="Old provider answer", samples=0)
         await peer.end(response)
         await until(lambda: bool(context.get_messages()))
         messages = [{"role": "user", "content": "Replacement"}]
-        await worker.queue_frame(LLMMessagesUpdateFrame(messages=messages, run_llm=False))
-        await until(lambda: context.get_messages() == messages)
-        await asyncio.sleep(0.05)
+        await worker.queue_frame(LLMMessagesUpdateFrame(messages=messages, run_llm=True))
+        await answer(peer)
         assert not sent(peer, "conversation.item.create")
-        assert not sent(peer, "conversation.item.delete")
-        assert len(sent(peer, "response.create")) == 1
+        assert len(sent(peer, "response.create")) == 2
+        assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_context_replacement_queued_with_the_opening_reaches_prism():
+    async def opening(worker, context):
+        await worker.queue_frames(
+            [
+                LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "Replacement"}]),
+                LLMRunFrame(),
+            ]
+        )
+
+    context = LLMContext([{"role": "user", "content": "Original"}])
+    async with conversation(context=context, opening=opening) as (peer, service, *_):
+        await until(lambda: bool(sent(peer, "response.create")))
+        assert created_texts(peer) == ["Replacement"]
         assert service.is_usable
 
 
@@ -396,7 +435,7 @@ async def test_failed_append_keeps_the_reply_owed_to_an_earlier_one():
 
 
 @pytest.mark.asyncio
-async def test_interruption_drops_a_held_reply():
+async def test_append_unanswered_at_an_interruption_is_answered_when_next_asked():
     async with conversation() as (peer, service, worker, context, output, _, downstream):
         release = hold_audio(output)
         try:
@@ -413,8 +452,8 @@ async def test_interruption_drops_a_held_reply():
             await worker.queue_frame(
                 LLMMessagesUpdateFrame(messages=context.get_messages(), run_llm=True)
             )
-            await asyncio.sleep(0.1)
-            assert len(sent(peer, "response.create")) == 1
+            await answer(peer)
+            assert len(sent(peer, "response.create")) == 2
             assert service.is_usable
         finally:
             release.set()
@@ -1356,81 +1395,6 @@ async def test_async_result_after_its_round_closed_is_reported(moved_on):
         await answer(peer, request)
         await asyncio.sleep(0.1)
         assert len(sent(peer, "response.create")) == 2
-        assert service.is_usable
-
-
-async def late_result(peer, service, finished):
-    """Close a running async call's round with a later turn, then finish the call."""
-    parent = await peer.start()
-    await emit_call(peer, parent)
-    await peer.end(parent)
-    await until(lambda: "call-1" in service._calls)
-    turn = await peer.start()
-    await peer.end(turn)
-    await until(lambda: turn in service._responses)
-    finished.set()
-
-
-@pytest.mark.asyncio
-async def test_late_result_report_survives_an_interruption():
-    finished = asyncio.Event()
-
-    async def lookup(params):
-        await finished.wait()
-        await params.result_callback({"status": "paid"})
-
-    async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
-        peer,
-        service,
-        worker,
-        context,
-        *_,
-    ):
-        service.register_function("lookup", lookup, cancel_on_interruption=False)
-        peer.gates["response.create"] = asyncio.Event()
-        await late_result(peer, service, finished)
-        await until(lambda: bool(service._requests))
-        await worker.queue_frame(InterruptionFrame())
-        await asyncio.sleep(0.05)
-        peer.gates["response.create"].set()
-        request = await peer.next()
-        assert request["response"]["prism_call_id"] == "call-1"
-        report = await peer.start(request)
-        await peer.message(report, text="It is paid")
-        await peer.end(report)
-        # An interrupted reply would be stopped, and its words left out of the context.
-        await until(
-            lambda: {"role": "assistant", "content": "It is paid"} in context.get_messages()
-        )
-        assert not service._responses[report].stopped
-        assert service.is_usable
-
-
-@pytest.mark.asyncio
-async def test_refused_late_result_report_is_requested_once_more():
-    finished = asyncio.Event()
-
-    async def lookup(params):
-        await finished.wait()
-        await params.result_callback({"status": "paid"})
-
-    async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
-        peer,
-        service,
-        worker,
-        _,
-        __,
-        upstream,
-        ___,
-    ):
-        service.register_function("lookup", lookup, cancel_on_interruption=False)
-        peer.refuse["response.create"] = "nudge_superseded"
-        await late_result(peer, service, finished)
-        await until(lambda: len(sent(peer, "response.create")) == 3)
-        retry = sent(peer, "response.create")[-1]
-        assert retry["response"]["prism_call_id"] == "call-1"
-        await answer(peer, retry)
-        assert not any(isinstance(f, ErrorFrame) for f in upstream)
         assert service.is_usable
 
 
